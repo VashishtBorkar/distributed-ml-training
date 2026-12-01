@@ -14,14 +14,22 @@ is your design.
 package main
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"net/rpc"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
+type requestKey struct {
+	ClerkId ClerkId
+	Seq     Seq
+}
 /*
 KVServer is one server in the cluster. peers is the full list of
 server RPC addresses including this one, and me is this server's
@@ -42,6 +50,8 @@ type KVServer struct {
 
 	/* Add your state here: the map, the dedup table, your log or
 	   any other ordering structure, timers, goroutines. */
+	mp      map[string]string
+	replies map[requestKey]ClientReply
 }
 
 /*
@@ -50,7 +60,9 @@ there is saved state. Return promptly; put long running work in
 goroutines spawned here.
 */
 func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
-	_, _, _ = peers, me, dataDir
+	kv := &KVServer{peers: peers, me: me, dataDir: dataDir}
+	kv.mp = make(map[string]string)
+	kv.replies = make(map[requestKey]ClientReply)
 	panic("not implemented yet")
 }
 
@@ -91,8 +103,20 @@ type Clerk struct {
 	servers []string
 	id      ClerkId
 	seq     uint64
+	leader  int
+	client  *rpc.Client
+	conn    net.Conn
 
 	/* Add your state here. */
+}
+
+
+func generateClerkId() ClerkId {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic(err)
+	}
+	return ClerkId(binary.BigEndian.Uint64(buf[:]))
 }
 
 /*
@@ -103,6 +127,7 @@ alone is not enough; see the P2 Piazza thread.
 */
 func MakeClerk(servers []string) *Clerk {
 	ck := &Clerk{servers: servers}
+	ck.id = generateClerkId()
 	return ck
 }
 
@@ -120,12 +145,91 @@ retrying through timeouts and leader changes. Must be linearizable
 with respect to Puts and Appends.
 */
 func (ck *Clerk) Get(key string) string {
-	panic("not implemented yet")
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
+
+	seq := ck.nextSeq()
+	args := ClientArgs{Key: key, ClerkId: ck.id, Seq: seq, Op: OpGet}
+	for {
+		var reply ClientReply
+
+		if ck.client == nil {
+			conn, err := net.DialTimeout("tcp", ck.servers[ck.leader], time.Second)
+			if err == nil {
+				ck.conn = conn
+				ck.client = rpc.NewClient(conn)
+
+			} else {
+				ck.leader = (ck.leader+1) % len(ck.servers)
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+		}
+
+		err := ck.conn.SetDeadline(time.Now().Add(time.Second))
+		if err == nil {
+			err = ck.client.Call("KVServer.ClientRequest", args, &reply)
+		}
+
+		if err == nil {
+			switch reply.Err {
+			case OK:
+				return reply.Value
+			case ErrNoKey:
+				return ""
+			}
+		}
+
+		// failed
+		ck.client.Close()
+		ck.client = nil
+		ck.conn = nil
+		ck.leader = (ck.leader+1) % len(ck.servers)
+		time.Sleep(50 * time.Millisecond)
+
+	}
 }
 
 /* Put overwrites the value for key. */
 func (ck *Clerk) Put(key, value string) {
-	panic("not implemented yet")
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
+
+	seq := ck.nextSeq()
+	args := ClientArgs{Key: key, Value: value, ClerkId: ck.id, Seq: seq, Op: OpPut}
+	for {
+		var reply ClientReply
+
+		if ck.client == nil {
+			conn, err := net.DialTimeout("tcp", ck.servers[ck.leader], time.Second)
+			if err == nil {
+				ck.conn = conn
+				ck.client = rpc.NewClient(conn)
+
+			} else {
+				ck.leader = (ck.leader+1) % len(ck.servers)
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+		}
+
+		err := ck.conn.SetDeadline(time.Now().Add(time.Second))
+		if err == nil {
+			err = ck.client.Call("KVServer.ClientRequest", args, &reply)
+		}
+
+		if err == nil && reply.Err == OK{
+			return
+		}
+
+		// failed
+		ck.client.Close()
+		ck.client = nil
+		ck.conn = nil
+		ck.leader = (ck.leader+1) % len(ck.servers)
+		time.Sleep(50 * time.Millisecond)
+
+	}
 }
 
 /*
@@ -184,7 +288,20 @@ func die(msg string) {
 
 /* net.Listen on tcp addr, loop over rpc.Accept. */
 func serveForever(addr string) {
-	panic("not implemented yet")
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		die(fmt.Sprintf("listen: %v", err))
+	}
+	defer listener.Close()
+
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			die(fmt.Sprintf("accept: %v", err))
+		}
+
+		go rpc.ServeConn(conn)
+	}
 }
 
 /* Split a comma separated string, trim whitespace. */
