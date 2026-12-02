@@ -24,12 +24,52 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"encoding/gob"
+	"path/filepath"
+	"strings"
 )
 
 type requestKey struct {
 	ClerkId ClerkId
 	Seq     Seq
 }
+
+type Role int
+const (
+	Follower Role = 0
+	Candidate Role = 1
+	Leader Role = 2
+)
+
+const (
+	electionTimeoutMin = 300 * time.Millisecond
+	electionTimeoutRandom = 300 * time.Millisecond
+)
+
+type logEntry struct {
+	Term int
+	Command ClientArgs
+}
+
+type saveState struct {
+	CurrentTerm int
+	VotedFor int
+	Log []logEntry
+}
+
+type RequestVoteArgs struct {
+	Term int
+	CandidateId int
+	LastLogIndex int
+	LastLogTerm int
+}
+
+type RequestVoteReply struct {
+	Term        int
+	VoteGranted bool
+}
+
+
 /*
 KVServer is one server in the cluster. peers is the full list of
 server RPC addresses including this one, and me is this server's
@@ -52,6 +92,253 @@ type KVServer struct {
 	   any other ordering structure, timers, goroutines. */
 	mp      map[string]string
 	replies map[requestKey]ClientReply
+
+	currentTerm int
+	votedFor int
+	log []logEntry
+
+	role Role
+	commitIndex int
+	lastApplied int
+	electionDeadline time.Time
+
+	nextIndex []int
+	matchIndex []int
+}
+
+func (kv *KVServer) saveStateToDisk() error {
+	state := saveState{CurrentTerm: kv.currentTerm, VotedFor: kv.votedFor, Log: kv.log}
+	file, err := os.CreateTemp(kv.dataDir, "state-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+
+	if err := gob.NewEncoder(file).Encode(state); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+
+	target := filepath.Join(kv.dataDir, "state.gob")
+	if err := os.Rename(file.Name(), target); err != nil {
+		return err
+	}
+
+	dir, err := os.Open(kv.dataDir)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+func (kv *KVServer) restoreState() (bool, error) {
+	path := filepath.Join(kv.dataDir, "state.gob")
+	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+
+	var state saveState
+	if err := gob.NewDecoder(file).Decode(&state); err != nil {
+		return false, err
+	}
+	if len(state.Log) == 0 {
+		return false, fmt.Errorf("saved log is missing its initial entry")
+	}
+
+	kv.currentTerm = state.CurrentTerm
+	kv.votedFor = state.VotedFor
+	kv.log = state.Log
+	return true, nil
+}
+
+func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	reply.Term = kv.currentTerm
+	reply.VoteGranted = false
+
+	if kv.isDead() {
+		return fmt.Errorf("server is shut down")
+	}
+
+	if args.Term < kv.currentTerm {
+		return nil
+	}
+
+	if args.Term > kv.currentTerm {
+		kv.currentTerm = args.Term
+		kv.votedFor = -1
+		kv.role = Follower
+
+		if err := kv.saveStateToDisk(); err != nil {
+			kv.Kill()
+			return err
+		}
+	}
+
+	reply.Term = kv.currentTerm
+	lastIndex := len(kv.log) - 1
+	lastTerm := kv.log[lastIndex].Term
+
+
+	logUpToDate := args.LastLogTerm > lastTerm || (args.LastLogTerm == lastTerm && args.LastLogIndex >= lastIndex)
+
+	canVote := kv.votedFor == -1 || kv.votedFor == args.CandidateId
+
+	if !canVote || !logUpToDate {
+		return nil
+	}
+
+	kv.votedFor = args.CandidateId
+
+	if err := kv.saveStateToDisk(); err != nil {
+		kv.Kill()
+		return err
+	}
+
+	kv.resetDeadline()
+	reply.VoteGranted = true
+	return nil
+}
+
+func (kv *KVServer) resetDeadline() {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic(err)
+	}
+
+	delay := electionTimeoutMin + binary.BigEndian.Uint64(buf[:])%electionTimeoutRandom
+	kv.electionDeadline = time.Now().Add(time.Duration(delay))
+}
+
+func (kv *KVServer) beginElectionLocked() (RequestVoteArgs, error) {
+	if kv.isDead() {
+		return RequestVoteArgs{}, fmt.Errorf("server is shut down")
+	}
+
+	kv.role = Candidate
+	kv.votedFor = kv.me
+	kv.currentTerm++
+	kv.resetDeadline()
+
+	if err := kv.saveStateToDisk(); err != nil {
+		kv.Kill()
+		return RequestVoteArgs{}, err
+	}
+
+	lastIndex := len(kv.log) - 1
+	args := RequestVoteArgs{
+		Term:         kv.currentTerm,
+		CandidateId:  kv.me,
+		LastLogIndex: lastIndex,
+		LastLogTerm:  kv.log[lastIndex].Term,
+	}
+
+	return args, nil
+}
+
+func (kv *KVServer) sendRequestVote(peer int, args RequestVoteArgs,
+) (RequestVoteReply, error) {
+	var reply RequestVoteReply
+
+	conn, err := net.DialTimeout(
+		"tcp", kv.peers[peer], voteRPCTimeout,
+	)
+	if err != nil {
+		return reply, err
+	}
+
+	client := rpc.NewClient(conn)
+	defer client.Close()
+
+	if err := conn.SetDeadline(time.Now().Add(voteRPCTimeout)); err != nil {
+		return reply, err
+	}
+
+	err = client.Call("KVServer.RequestVote", args, &reply)
+	return reply, err
+}
+
+
+func (kv *KVServer) becomeLeader() {
+	kv.role = Leader
+	kv.nextIndex = make([]int, len(kv.peers))
+	kv.matchIndex = make([]int, len(kv.peers))
+
+	for peer := range kv.peers {
+		kv.nextIndex[peer] = len(kv.log)
+	}
+	kv.matchIndex[kv.me] = len(kv.log) - 1
+}
+
+func (kv *KVServer) getVotes(args RequestVoteArgs) {
+	votes := 1
+	kv.mu.Lock()
+	if kv.isDead() || kv.role != Candidate || kv.currentTerm != args.Term {
+		kv.mu.Unlock()
+		return
+	}
+
+	if votes >= len(kv.peers)/2 + 1 {
+		kv.becomeLeader()
+		kv.mu.Unlock()
+		return
+	}
+	kv.mu.Unlock()
+
+	for peer := range kv.peers {
+		if peer == kv.me {
+			continue
+		}
+
+		go func(peer int) {
+			reply, err := kv.sendRequestVote(peer, args)
+			if err != nil {
+				return
+			}
+
+			kv.mu.Lock()
+			defer kv.mu.Unlock()
+
+			if kv.isDead() {
+				return
+			}
+
+			if reply.Term > kv.currentTerm {
+				kv.currentTerm = reply.Term
+				kv.votedFor = -1
+				kv.role = Follower
+
+				if err := kv.saveStateToDisk(); err != nil {
+					kv.Kill()
+				}
+				return
+			}
+
+			if kv.role != Candidate || kv.currentTerm != args.Term {
+				return
+			}
+
+			if reply.Term == args.Term && reply.VoteGranted {
+				votes++
+				if votes >= len(kv.peers)/2 + 1 {
+					kv.becomeLeader()
+				}
+			}
+		}(peer)
+	}
 }
 
 /*
@@ -63,6 +350,19 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 	kv := &KVServer{peers: peers, me: me, dataDir: dataDir}
 	kv.mp = make(map[string]string)
 	kv.replies = make(map[requestKey]ClientReply)
+
+	kv.role = Follower
+	kv.votedFor = -1
+	kv.log = []logEntry{{Term: 0}}
+
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		panic(err)
+	}
+
+	_, err := kv.restoreState()
+	if err != nil {
+		panic(err)
+	}
 	panic("not implemented yet")
 }
 
@@ -239,7 +539,44 @@ retried Append must return the same prior value the first attempt
 returned.
 */
 func (ck *Clerk) Append(key, value string) string {
-	panic("not implemented yet")
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
+
+	seq := ck.nextSeq()
+	args := ClientArgs{Key: key, Value: value, ClerkId: ck.id, Seq: seq, Op: OpAppend}
+	for {
+		var reply ClientReply
+
+		if ck.client == nil {
+			conn, err := net.DialTimeout("tcp", ck.servers[ck.leader], time.Second)
+			if err == nil {
+				ck.conn = conn
+				ck.client = rpc.NewClient(conn)
+
+			} else {
+				ck.leader = (ck.leader+1) % len(ck.servers)
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+		}
+
+		err := ck.conn.SetDeadline(time.Now().Add(time.Second))
+		if err == nil {
+			err = ck.client.Call("KVServer.ClientRequest", args, &reply)
+		}
+
+		if err == nil && reply.Err == OK{
+			return reply.Value
+		}
+
+		// failed
+		ck.client.Close()
+		ck.client = nil
+		ck.conn = nil
+		ck.leader = (ck.leader+1) % len(ck.servers)
+		time.Sleep(50 * time.Millisecond)
+
+	}
 }
 
 func main() {
@@ -306,5 +643,9 @@ func serveForever(addr string) {
 
 /* Split a comma separated string, trim whitespace. */
 func splitCSV(s string) []string {
-	panic("not implemented yet")
+	parts := strings.Split(s, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
 }
