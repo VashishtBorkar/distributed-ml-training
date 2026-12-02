@@ -44,6 +44,9 @@ const (
 const (
 	electionTimeoutMin = 300 * time.Millisecond
 	electionTimeoutRandom = 300 * time.Millisecond
+	voteRPCTimeout = 100 * time.Millisecond
+	heartbeatInterval = 50 * time.Millisecond
+	appendRPCTimeout = 100 * time.Millisecond
 )
 
 type logEntry struct {
@@ -67,6 +70,19 @@ type RequestVoteArgs struct {
 type RequestVoteReply struct {
 	Term        int
 	VoteGranted bool
+}
+
+type AppendEntriesArgs struct {
+	Term         int
+	PrevLogIndex int
+	PrevLogTerm  int
+	Entries      []logEntry
+	LeaderCommit int
+}
+
+type AppendEntriesReply struct {
+	Term    int
+	Success bool
 }
 
 
@@ -219,8 +235,8 @@ func (kv *KVServer) resetDeadline() {
 		panic(err)
 	}
 
-	delay := electionTimeoutMin + binary.BigEndian.Uint64(buf[:])%electionTimeoutRandom
-	kv.electionDeadline = time.Now().Add(time.Duration(delay))
+	delay := electionTimeoutMin + time.Duration(binary.BigEndian.Uint64(buf[:])%uint64(electionTimeoutRandom))
+	kv.electionDeadline = time.Now().Add(delay)
 }
 
 func (kv *KVServer) beginElectionLocked() (RequestVoteArgs, error) {
@@ -269,6 +285,121 @@ func (kv *KVServer) sendRequestVote(peer int, args RequestVoteArgs,
 
 	err = client.Call("KVServer.RequestVote", args, &reply)
 	return reply, err
+}
+
+func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesReply) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	*reply = AppendEntriesReply{Term: kv.currentTerm}
+	if kv.isDead() {
+		return fmt.Errorf("server is shut down")
+	}
+	if args.Term < kv.currentTerm {
+		return nil
+	}
+
+	termChanged := args.Term > kv.currentTerm
+	if termChanged {
+		kv.currentTerm = args.Term
+		kv.votedFor = -1
+	}
+	kv.role = Follower
+	kv.resetDeadline()
+	reply.Term = kv.currentTerm
+
+	matches := args.PrevLogIndex >= 0 && args.PrevLogIndex < len(kv.log) &&
+		kv.log[args.PrevLogIndex].Term == args.PrevLogTerm
+	logChanged := false
+	if matches {
+		for offset, entry := range args.Entries {
+			index := args.PrevLogIndex + 1 + offset
+			if index < len(kv.log) && kv.log[index].Term == entry.Term {
+				continue
+			}
+			kv.log = append(kv.log[:index], args.Entries[offset:]...)
+			logChanged = true
+			break
+		}
+	}
+	if termChanged || logChanged {
+		if err := kv.saveStateToDisk(); err != nil {
+			kv.Kill()
+			return err
+		}
+	}
+	if matches {
+		lastMatched := args.PrevLogIndex + len(args.Entries)
+		kv.commitIndex = max(kv.commitIndex, min(args.LeaderCommit, lastMatched))
+		reply.Success = true
+	}
+	return nil
+}
+
+func (kv *KVServer) heartbeatLoop(peer int) {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		if kv.isDead() {
+			return
+		}
+		kv.replicateToPeer(peer)
+	}
+}
+
+func (kv *KVServer) replicateToPeer(peer int) {
+	kv.mu.Lock()
+	if kv.isDead() || kv.role != Leader {
+		kv.mu.Unlock()
+		return
+	}
+	next := kv.nextIndex[peer]
+	args := AppendEntriesArgs{
+		Term:         kv.currentTerm,
+		PrevLogIndex: next - 1,
+		PrevLogTerm:  kv.log[next-1].Term,
+		Entries:      append([]logEntry(nil), kv.log[next:]...),
+		LeaderCommit: kv.commitIndex,
+	}
+	kv.mu.Unlock()
+
+	conn, err := net.DialTimeout("tcp", kv.peers[peer], appendRPCTimeout)
+	if err != nil {
+		return
+	}
+	client := rpc.NewClient(conn)
+	defer client.Close()
+	if err := conn.SetDeadline(time.Now().Add(appendRPCTimeout)); err != nil {
+		return
+	}
+	var reply AppendEntriesReply
+	if err := client.Call("KVServer.AppendEntries", args, &reply); err != nil {
+		return
+	}
+
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if kv.isDead() {
+		return
+	}
+	if reply.Term > kv.currentTerm {
+		kv.currentTerm = reply.Term
+		kv.votedFor = -1
+		kv.role = Follower
+		kv.resetDeadline()
+		if err := kv.saveStateToDisk(); err != nil {
+			kv.Kill()
+		}
+		return
+	}
+	if kv.role != Leader || args.Term != kv.currentTerm {
+		return
+	}
+	if reply.Success {
+		kv.matchIndex[peer] = args.PrevLogIndex + len(args.Entries)
+		kv.nextIndex[peer] = kv.matchIndex[peer] + 1
+	} else {
+		kv.nextIndex[peer] = max(1, next-1)
+	}
 }
 
 
@@ -363,7 +494,35 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 	if err != nil {
 		panic(err)
 	}
-	panic("not implemented yet")
+	kv.resetDeadline()
+	go kv.electionLoop()
+	for peer := range kv.peers {
+		if peer != kv.me {
+			go kv.heartbeatLoop(peer)
+		}
+	}
+	return kv
+}
+
+func (kv *KVServer) electionLoop() {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		if kv.isDead() {
+			return
+		}
+		kv.mu.Lock()
+		if kv.role == Leader || time.Now().Before(kv.electionDeadline) {
+			kv.mu.Unlock()
+			continue
+		}
+		args, err := kv.beginElectionLocked()
+		kv.mu.Unlock()
+		if err != nil {
+			return
+		}
+		kv.getVotes(args)
+	}
 }
 
 /*
