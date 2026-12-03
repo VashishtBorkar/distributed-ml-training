@@ -332,7 +332,6 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	if matches {
 		lastMatched := args.PrevLogIndex + len(args.Entries)
 		kv.commitThroughLocked(min(args.LeaderCommit, lastMatched))
-		kv.applyCommitted()
 		reply.Success = true
 	}
 	return nil
