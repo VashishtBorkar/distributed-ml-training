@@ -47,6 +47,7 @@ const (
 	voteRPCTimeout = 100 * time.Millisecond
 	heartbeatInterval = 50 * time.Millisecond
 	appendRPCTimeout = 100 * time.Millisecond
+	raftNoop = "RaftNoop"
 )
 
 type logEntry struct {
@@ -120,6 +121,7 @@ type KVServer struct {
 
 	nextIndex []int
 	matchIndex []int
+	replicateWake []chan struct{}
 }
 
 func (kv *KVServer) saveStateToDisk() error {
@@ -329,7 +331,8 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	}
 	if matches {
 		lastMatched := args.PrevLogIndex + len(args.Entries)
-		kv.commitIndex = max(kv.commitIndex, min(args.LeaderCommit, lastMatched))
+		kv.commitThroughLocked(min(args.LeaderCommit, lastMatched))
+		kv.applyCommitted()
 		reply.Success = true
 	}
 	return nil
@@ -338,7 +341,11 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 func (kv *KVServer) heartbeatLoop(peer int) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
-	for range ticker.C {
+	for {
+		select {
+		case <-ticker.C:
+		case <-kv.replicateWake[peer]:
+		}
 		if kv.isDead() {
 			return
 		}
@@ -397,6 +404,7 @@ func (kv *KVServer) replicateToPeer(peer int) {
 	if reply.Success {
 		kv.matchIndex[peer] = args.PrevLogIndex + len(args.Entries)
 		kv.nextIndex[peer] = kv.matchIndex[peer] + 1
+		kv.advanceLeaderCommitLocked()
 	} else {
 		kv.nextIndex[peer] = max(1, next-1)
 	}
@@ -411,7 +419,53 @@ func (kv *KVServer) becomeLeader() {
 	for peer := range kv.peers {
 		kv.nextIndex[peer] = len(kv.log)
 	}
+	// A current-term commit also commits the preceding log prefix on restart.
+	kv.appendLeaderEntryLocked(ClientArgs{Op: raftNoop})
+}
+
+func (kv *KVServer) appendLeaderEntryLocked(args ClientArgs) bool {
+	kv.log = append(kv.log, logEntry{Term: kv.currentTerm, Command: args})
+	if err := kv.saveStateToDisk(); err != nil {
+		kv.Kill()
+		return false
+	}
 	kv.matchIndex[kv.me] = len(kv.log) - 1
+	kv.advanceLeaderCommitLocked()
+	for _, wake := range kv.replicateWake {
+		if wake != nil {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+	}
+	return true
+}
+
+func (kv *KVServer) advanceLeaderCommitLocked() {
+	majority := len(kv.peers)/2 + 1
+	for index := len(kv.log) - 1; index > kv.commitIndex; index-- {
+		if kv.log[index].Term != kv.currentTerm {
+			break
+		}
+		replicas := 0
+		for _, matched := range kv.matchIndex {
+			if matched >= index {
+				replicas++
+			}
+		}
+		if replicas >= majority {
+			kv.commitThroughLocked(index)
+			return
+		}
+	}
+}
+
+func (kv *KVServer) commitThroughLocked(index int) {
+	if index > kv.commitIndex {
+		kv.commitIndex = index
+		kv.applyCommitted()
+	}
 }
 
 func (kv *KVServer) getVotes(args RequestVoteArgs) {
@@ -495,6 +549,12 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 		panic(err)
 	}
 	kv.resetDeadline()
+	kv.replicateWake = make([]chan struct{}, len(kv.peers))
+	for peer := range kv.peers {
+		if peer != kv.me {
+			kv.replicateWake[peer] = make(chan struct{}, 1)
+		}
+	}
 	go kv.electionLoop()
 	for peer := range kv.peers {
 		if peer != kv.me {
@@ -532,8 +592,113 @@ to produce the reply. At most once semantics keyed on (ClerkId, Seq)
 are required: a retried request with the same key returns the same
 reply as the first time.
 */
+func (kv *KVServer) applyCommitted() {
+	for kv.lastApplied < kv.commitIndex {
+		index := kv.lastApplied + 1
+		args := kv.log[index].Command
+		if args.Op != raftNoop {
+			kv.applyCommand(args)
+		}
+		kv.lastApplied = index
+	}
+}
+
+func (kv *KVServer) applyCommand(args ClientArgs) ClientReply {
+	id := requestKey{ClerkId: args.ClerkId, Seq: args.Seq}
+	if cached, found := kv.replies[id]; found {
+		return cached
+	}
+	result := ClientReply{Err: OK}
+	switch args.Op {
+	case OpGet:
+		value, found := kv.mp[args.Key]
+		if found {
+			result.Value = value
+		} else {
+			result.Err = ErrNoKey
+		}
+	case OpPut:
+		kv.mp[args.Key] = args.Value
+	case OpAppend:
+		prior := kv.mp[args.Key]
+		kv.mp[args.Key] = prior + args.Value
+		result.Value = prior
+	default:
+		panic("unexpected operation in committed log: " + args.Op)
+	}
+
+	kv.replies[id] = result
+	return result
+}
+
+
 func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
-	panic("not implemented yet")
+	id := requestKey{ClerkId: args.ClerkId, Seq: args.Seq}
+
+	kv.mu.Lock()
+	if kv.isDead() {
+		kv.mu.Unlock()
+		*reply = ClientReply{Err: ErrShutdown}
+		return nil
+	}
+	if kv.role != Leader {
+		kv.mu.Unlock()
+		*reply = ClientReply{Err: ErrWrongLeader}
+		return nil
+	}
+
+	switch args.Op {
+	case OpGet, OpPut, OpAppend:
+	default:
+		kv.mu.Unlock()
+		return fmt.Errorf("unsupported client operation %q", args.Op)
+	}
+
+	if cached, found := kv.replies[id]; found {
+		kv.mu.Unlock()
+		*reply = cached
+		return nil
+	}
+
+	term := kv.currentTerm
+	if !kv.appendLeaderEntryLocked(args) {
+		kv.mu.Unlock()
+		*reply = ClientReply{Err: ErrShutdown}
+		return nil
+	}
+	kv.mu.Unlock()
+
+	deadline := time.NewTimer(750 * time.Millisecond)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		kv.mu.Lock()
+		dead := kv.isDead()
+		cached, applied := kv.replies[id]
+		stillLeader := kv.role == Leader && kv.currentTerm == term
+		kv.mu.Unlock()
+
+		switch {
+		case dead:
+			*reply = ClientReply{Err: ErrShutdown}
+			return nil
+		case applied:
+			*reply = cached
+			return nil
+		case !stillLeader:
+			*reply = ClientReply{Err: ErrWrongLeader}
+			return nil
+		}
+
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			*reply = ClientReply{Err: ErrTimeout}
+			return nil
+		}
+	}
 }
 
 /*
