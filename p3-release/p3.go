@@ -330,6 +330,7 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	if matches {
 		lastMatched := args.PrevLogIndex + len(args.Entries)
 		kv.commitIndex = max(kv.commitIndex, min(args.LeaderCommit, lastMatched))
+		kv.applyCommitted()
 		reply.Success = true
 	}
 	return nil
@@ -532,8 +533,120 @@ to produce the reply. At most once semantics keyed on (ClerkId, Seq)
 are required: a retried request with the same key returns the same
 reply as the first time.
 */
+func (kv *KVServer) applyCommitted() {
+	for kv.lastApplied < kv.commitIndex {
+		index := kv.lastApplied + 1
+		args := kv.log[index].Command
+		kv.applyCommand(args)
+		kv.lastApplied = index
+	}
+}
+
+func (kv *KVServer) applyCommand(args ClientArgs) ClientReply {
+	id := requestKey{ClerkId: args.ClerkId, Seq: args.Seq}
+	if cached, found := kv.replies[id]; found {
+		return cached
+	}
+	result := ClientReply{Err: OK}
+	switch args.Op {
+	case OpGet:
+		value, found := kv.mp[args.Key]
+		if found {
+			result.Value = value
+		} else {
+			result.Err = ErrNoKey
+		}
+	case OpPut:
+		kv.mp[args.Key] = args.Value
+	case OpAppend:
+		prior := kv.mp[args.Key]
+		kv.mp[args.Key] = prior + args.Value
+		result.Value = prior
+	default:
+		panic("unexpected operation in committed log: " + args.Op)
+	}
+
+	kv.replies[id] = result
+	return result
+}
+
+
 func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
-	panic("not implemented yet")
+	id := requestKey{ClerkId: args.ClerkId, Seq: args.Seq}
+
+	kv.mu.Lock()
+	if kv.isDead() {
+		kv.mu.Unlock()
+		*reply = ClientReply{Err: ErrShutdown}
+		return nil
+	}
+	if kv.role != Leader {
+		kv.mu.Unlock()
+		*reply = ClientReply{Err: ErrWrongLeader}
+		return nil
+	}
+
+	switch args.Op {
+	case OpGet, OpPut, OpAppend:
+	default:
+		kv.mu.Unlock()
+		return fmt.Errorf("unsupported client operation %q", args.Op)
+	}
+
+	if cached, found := kv.replies[id]; found {
+		kv.mu.Unlock()
+		*reply = cached
+		return nil
+	}
+
+	term := kv.currentTerm
+	index := len(kv.log)
+	kv.log = append(kv.log, logEntry{Term: term, Command: args})
+	if err := kv.saveStateToDisk(); err != nil {
+		kv.Kill()
+		kv.mu.Unlock()
+		*reply = ClientReply{Err: ErrShutdown}
+		return nil
+	}
+	kv.matchIndex[kv.me] = index
+
+	if len(kv.peers) == 1 {
+		kv.commitIndex = index
+		kv.applyCommitted()
+	}
+	kv.mu.Unlock()
+
+	deadline := time.NewTimer(750 * time.Millisecond)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		kv.mu.Lock()
+		dead := kv.isDead()
+		cached, applied := kv.replies[id]
+		stillLeader := kv.role == Leader && kv.currentTerm == term
+		kv.mu.Unlock()
+
+		switch {
+		case dead:
+			*reply = ClientReply{Err: ErrShutdown}
+			return nil
+		case applied:
+			*reply = cached
+			return nil
+		case !stillLeader:
+			*reply = ClientReply{Err: ErrWrongLeader}
+			return nil
+		}
+
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			*reply = ClientReply{Err: ErrTimeout}
+			return nil
+		}
+	}
 }
 
 /*
