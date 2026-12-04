@@ -104,6 +104,7 @@ type KVServer struct {
 	me      int
 	dataDir string
 	dead    int32
+	stopped chan struct{}
 
 	/* Add your state here: the map, the dedup table, your log or
 	   any other ordering structure, timers, goroutines. */
@@ -122,6 +123,16 @@ type KVServer struct {
 	nextIndex []int
 	matchIndex []int
 	replicateWake []chan struct{}
+	requestChanged chan struct{}
+}
+
+// Waiters capture this channel under mu, so they cannot miss a state change
+// between checking their request and going to sleep.
+func (kv *KVServer) notifyRequestsLocked() {
+	if kv.requestChanged != nil {
+		close(kv.requestChanged)
+		kv.requestChanged = nil
+	}
 }
 
 func (kv *KVServer) saveStateToDisk() error {
@@ -199,6 +210,7 @@ func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) e
 		kv.currentTerm = args.Term
 		kv.votedFor = -1
 		kv.role = Follower
+		kv.notifyRequestsLocked()
 
 		if err := kv.saveStateToDisk(); err != nil {
 			kv.Kill()
@@ -305,7 +317,10 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 		kv.currentTerm = args.Term
 		kv.votedFor = -1
 	}
-	kv.role = Follower
+	if kv.role != Follower {
+		kv.role = Follower
+		kv.notifyRequestsLocked()
+	}
 	kv.resetDeadline()
 	reply.Term = kv.currentTerm
 
@@ -340,22 +355,59 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 func (kv *KVServer) heartbeatLoop(peer int) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
+	var transport appendTransport
+	defer transport.close()
 	for {
 		select {
 		case <-ticker.C:
 		case <-kv.replicateWake[peer]:
+		case <-kv.stopped:
+			return
 		}
 		if kv.isDead() {
 			return
 		}
-		kv.replicateToPeer(peer)
+		kv.replicateToPeer(peer, &transport)
 	}
 }
 
-func (kv *KVServer) replicateToPeer(peer int) {
+// The heartbeat loop owns this connection and uses it for one RPC at a time.
+type appendTransport struct {
+	conn net.Conn
+	client *rpc.Client
+}
+
+func (transport *appendTransport) close() {
+	if transport.client != nil {
+		transport.client.Close()
+		transport.client = nil
+	}
+}
+
+func (transport *appendTransport) call(addr string, args AppendEntriesArgs, reply *AppendEntriesReply) error {
+	if transport.client == nil {
+		conn, err := net.DialTimeout("tcp", addr, appendRPCTimeout)
+		if err != nil {
+			return err
+		}
+		transport.conn = conn
+		transport.client = rpc.NewClient(conn)
+	}
+	err := transport.conn.SetDeadline(time.Now().Add(appendRPCTimeout))
+	if err == nil {
+		err = transport.client.Call("KVServer.AppendEntries", args, reply)
+	}
+	if err != nil {
+		transport.close()
+	}
+	return err
+}
+
+func (kv *KVServer) replicateToPeer(peer int, transport *appendTransport) {
 	kv.mu.Lock()
 	if kv.isDead() || kv.role != Leader {
 		kv.mu.Unlock()
+		transport.close()
 		return
 	}
 	next := kv.nextIndex[peer]
@@ -368,17 +420,8 @@ func (kv *KVServer) replicateToPeer(peer int) {
 	}
 	kv.mu.Unlock()
 
-	conn, err := net.DialTimeout("tcp", kv.peers[peer], appendRPCTimeout)
-	if err != nil {
-		return
-	}
-	client := rpc.NewClient(conn)
-	defer client.Close()
-	if err := conn.SetDeadline(time.Now().Add(appendRPCTimeout)); err != nil {
-		return
-	}
 	var reply AppendEntriesReply
-	if err := client.Call("KVServer.AppendEntries", args, &reply); err != nil {
+	if err := transport.call(kv.peers[peer], args, &reply); err != nil {
 		return
 	}
 
@@ -391,6 +434,7 @@ func (kv *KVServer) replicateToPeer(peer int) {
 		kv.currentTerm = reply.Term
 		kv.votedFor = -1
 		kv.role = Follower
+		kv.notifyRequestsLocked()
 		kv.resetDeadline()
 		if err := kv.saveStateToDisk(); err != nil {
 			kv.Kill()
@@ -464,6 +508,7 @@ func (kv *KVServer) commitThroughLocked(index int) {
 	if index > kv.commitIndex {
 		kv.commitIndex = index
 		kv.applyCommitted()
+		kv.notifyRequestsLocked()
 	}
 }
 
@@ -504,6 +549,7 @@ func (kv *KVServer) getVotes(args RequestVoteArgs) {
 				kv.currentTerm = reply.Term
 				kv.votedFor = -1
 				kv.role = Follower
+				kv.notifyRequestsLocked()
 
 				if err := kv.saveStateToDisk(); err != nil {
 					kv.Kill()
@@ -531,7 +577,7 @@ there is saved state. Return promptly; put long running work in
 goroutines spawned here.
 */
 func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
-	kv := &KVServer{peers: peers, me: me, dataDir: dataDir}
+	kv := &KVServer{peers: peers, me: me, dataDir: dataDir, stopped: make(chan struct{})}
 	kv.mp = make(map[string]string)
 	kv.replies = make(map[requestKey]ClientReply)
 
@@ -669,14 +715,19 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 
 	deadline := time.NewTimer(750 * time.Millisecond)
 	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
 
 	for {
 		kv.mu.Lock()
 		dead := kv.isDead()
 		cached, applied := kv.replies[id]
 		stillLeader := kv.role == Leader && kv.currentTerm == term
+		var changed <-chan struct{}
+		if !dead && !applied && stillLeader {
+			if kv.requestChanged == nil {
+				kv.requestChanged = make(chan struct{})
+			}
+			changed = kv.requestChanged
+		}
 		kv.mu.Unlock()
 
 		switch {
@@ -692,7 +743,8 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 		}
 
 		select {
-		case <-ticker.C:
+		case <-changed:
+		case <-kv.stopped:
 		case <-deadline.C:
 			*reply = ClientReply{Err: ErrTimeout}
 			return nil
@@ -706,7 +758,9 @@ kv.isDead() and exit. RPC handlers should return ErrShutdown after
 Kill.
 */
 func (kv *KVServer) Kill() {
-	atomic.StoreInt32(&kv.dead, 1)
+	if atomic.SwapInt32(&kv.dead, 1) == 0 && kv.stopped != nil {
+		close(kv.stopped)
+	}
 }
 
 func (kv *KVServer) isDead() bool {
