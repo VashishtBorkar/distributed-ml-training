@@ -48,6 +48,7 @@ const (
 	heartbeatInterval = 50 * time.Millisecond
 	appendRPCTimeout = 100 * time.Millisecond
 	raftNoop = "RaftNoop"
+	snapshotInterval = 256
 )
 
 type logEntry struct {
@@ -56,9 +57,18 @@ type logEntry struct {
 }
 
 type saveState struct {
+
 	CurrentTerm int
 	VotedFor int
 	Log []logEntry
+	Snapshot snapshotState
+}
+
+type snapshotState struct {
+	LastIncludedIndex int
+	LastIncludedTerm int
+	Values map[string]string
+	Replies map[requestKey]ClientReply
 }
 
 type RequestVoteArgs struct {
@@ -69,7 +79,7 @@ type RequestVoteArgs struct {
 }
 
 type RequestVoteReply struct {
-	Term        int
+	Term int
 	VoteGranted bool
 }
 
@@ -82,10 +92,22 @@ type AppendEntriesArgs struct {
 }
 
 type AppendEntriesReply struct {
+
 	Term    int
 	Success bool
+	CompactedThrough int
 }
 
+type InstallSnapshotArgs struct {
+	Term int
+	Snapshot snapshotState
+}
+
+type InstallSnapshotReply struct {
+
+	Term int
+	Success bool
+}
 
 /*
 KVServer is one server in the cluster. peers is the full list of
@@ -99,6 +121,8 @@ constructing a new one with the same dataDir and the same peers
 list.
 */
 type KVServer struct {
+
+
 	mu      sync.Mutex
 	peers   []string
 	me      int
@@ -114,6 +138,7 @@ type KVServer struct {
 	currentTerm int
 	votedFor int
 	log []logEntry
+	snapshot snapshotState
 
 	role Role
 	commitIndex int
@@ -126,17 +151,27 @@ type KVServer struct {
 	requestChanged chan struct{}
 }
 
-// Waiters capture this channel under mu, so they cannot miss a state change
-// between checking their request and going to sleep.
-func (kv *KVServer) notifyRequestsLocked() {
+
+func (kv *KVServer) notifyRequest() {
 	if kv.requestChanged != nil {
 		close(kv.requestChanged)
 		kv.requestChanged = nil
 	}
 }
 
-func (kv *KVServer) saveStateToDisk() error {
-	state := saveState{CurrentTerm: kv.currentTerm, VotedFor: kv.votedFor, Log: kv.log}
+func (kv *KVServer) lastLogIndex() int {
+	return kv.snapshot.LastIncludedIndex + len(kv.log) - 1
+}
+
+func (kv *KVServer) logTerm(index int) (int, bool) {
+	offset := index - kv.snapshot.LastIncludedIndex
+	if offset < 0 || offset >= len(kv.log) {
+		return 0, false
+	}
+	return kv.log[offset].Term, true
+}
+
+func (kv *KVServer) writeStateToDisk(state saveState) error {
 	file, err := os.CreateTemp(kv.dataDir, "state-*.tmp")
 	if err != nil {
 		return err
@@ -167,6 +202,11 @@ func (kv *KVServer) saveStateToDisk() error {
 	return dir.Sync()
 }
 
+func (kv *KVServer) saveStateToDisk() error {
+	state := saveState{CurrentTerm: kv.currentTerm, VotedFor: kv.votedFor, Log: kv.log, Snapshot: kv.snapshot}
+	return kv.writeStateToDisk(state)
+}
+
 func (kv *KVServer) restoreState() (bool, error) {
 	path := filepath.Join(kv.dataDir, "state.gob")
 	file, err := os.Open(path)
@@ -187,8 +227,18 @@ func (kv *KVServer) restoreState() (bool, error) {
 	}
 
 	kv.currentTerm = state.CurrentTerm
+
 	kv.votedFor = state.VotedFor
 	kv.log = state.Log
+	kv.snapshot = state.Snapshot
+	kv.commitIndex = kv.snapshot.LastIncludedIndex
+	kv.lastApplied = kv.snapshot.LastIncludedIndex
+	for key, value := range kv.snapshot.Values {
+		kv.mp[key] = value
+	}
+	for id, reply := range kv.snapshot.Replies {
+		kv.replies[id] = reply
+	}
 	return true, nil
 }
 
@@ -210,7 +260,7 @@ func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) e
 		kv.currentTerm = args.Term
 		kv.votedFor = -1
 		kv.role = Follower
-		kv.notifyRequestsLocked()
+		kv.notifyRequest()
 
 		if err := kv.saveStateToDisk(); err != nil {
 			kv.Kill()
@@ -219,8 +269,8 @@ func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) e
 	}
 
 	reply.Term = kv.currentTerm
-	lastIndex := len(kv.log) - 1
-	lastTerm := kv.log[lastIndex].Term
+	lastIndex := kv.lastLogIndex()
+	lastTerm := kv.log[len(kv.log)-1].Term
 
 
 	logUpToDate := args.LastLogTerm > lastTerm || (args.LastLogTerm == lastTerm && args.LastLogIndex >= lastIndex)
@@ -253,7 +303,7 @@ func (kv *KVServer) resetDeadline() {
 	kv.electionDeadline = time.Now().Add(delay)
 }
 
-func (kv *KVServer) beginElectionLocked() (RequestVoteArgs, error) {
+func (kv *KVServer) beginElection() (RequestVoteArgs, error) {
 	if kv.isDead() {
 		return RequestVoteArgs{}, fmt.Errorf("server is shut down")
 	}
@@ -268,12 +318,11 @@ func (kv *KVServer) beginElectionLocked() (RequestVoteArgs, error) {
 		return RequestVoteArgs{}, err
 	}
 
-	lastIndex := len(kv.log) - 1
 	args := RequestVoteArgs{
 		Term:         kv.currentTerm,
 		CandidateId:  kv.me,
-		LastLogIndex: lastIndex,
-		LastLogTerm:  kv.log[lastIndex].Term,
+		LastLogIndex: kv.lastLogIndex(),
+		LastLogTerm:  kv.log[len(kv.log)-1].Term,
 	}
 
 	return args, nil
@@ -319,21 +368,23 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	}
 	if kv.role != Follower {
 		kv.role = Follower
-		kv.notifyRequestsLocked()
+		kv.notifyRequest()
 	}
 	kv.resetDeadline()
 	reply.Term = kv.currentTerm
 
-	matches := args.PrevLogIndex >= 0 && args.PrevLogIndex < len(kv.log) &&
-		kv.log[args.PrevLogIndex].Term == args.PrevLogTerm
+	prevTerm, found := kv.logTerm(args.PrevLogIndex)
+	matches := found && prevTerm == args.PrevLogTerm
+
 	logChanged := false
 	if matches {
 		for offset, entry := range args.Entries {
 			index := args.PrevLogIndex + 1 + offset
-			if index < len(kv.log) && kv.log[index].Term == entry.Term {
+			localOffset := index - kv.snapshot.LastIncludedIndex
+			if localOffset < len(kv.log) && kv.log[localOffset].Term == entry.Term {
 				continue
 			}
-			kv.log = append(kv.log[:index], args.Entries[offset:]...)
+			kv.log = append(kv.log[:localOffset], args.Entries[offset:]...)
 			logChanged = true
 			break
 		}
@@ -346,9 +397,71 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	}
 	if matches {
 		lastMatched := args.PrevLogIndex + len(args.Entries)
-		kv.commitThroughLocked(min(args.LeaderCommit, lastMatched))
-		reply.Success = true
+		kv.commitThrough(min(args.LeaderCommit, lastMatched))
+		reply.Success = !kv.isDead()
+	} else if args.PrevLogIndex < kv.snapshot.LastIncludedIndex {
+		reply.CompactedThrough = kv.snapshot.LastIncludedIndex
 	}
+	return nil
+}
+
+func (kv *KVServer) InstallSnapshot(args InstallSnapshotArgs, reply *InstallSnapshotReply) error {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	*reply = InstallSnapshotReply{Term: kv.currentTerm}
+	if kv.isDead() {
+		return fmt.Errorf("server is shut down")
+	}
+	if args.Term < kv.currentTerm {
+		return nil
+	}
+
+	termChanged := args.Term > kv.currentTerm
+	if termChanged {
+		kv.currentTerm = args.Term
+		kv.votedFor = -1
+	}
+	kv.role = Follower
+	kv.resetDeadline()
+	kv.notifyRequest()
+	reply.Term = kv.currentTerm
+
+	snapshot := args.Snapshot
+	index := snapshot.LastIncludedIndex
+	if index <= kv.lastApplied {
+		if termChanged {
+			if err := kv.saveStateToDisk(); err != nil {
+				kv.Kill()
+				return err
+			}
+		}
+		reply.Success = true
+		return nil
+	}
+
+	suffix := []logEntry{{Term: snapshot.LastIncludedTerm}}
+	if term, found := kv.logTerm(index); found && term == snapshot.LastIncludedTerm {
+		offset := index - kv.snapshot.LastIncludedIndex
+		suffix = append(suffix, kv.log[offset+1:]...)
+	}
+	state := saveState{CurrentTerm: kv.currentTerm, VotedFor: kv.votedFor, Log: suffix, Snapshot: snapshot}
+	if err := kv.writeStateToDisk(state); err != nil {
+		kv.Kill()
+		return err
+	}
+	kv.snapshot = snapshot
+	kv.log = suffix
+	kv.commitIndex = index
+	kv.lastApplied = index
+	kv.mp = make(map[string]string, len(snapshot.Values))
+	for key, value := range snapshot.Values {
+		kv.mp[key] = value
+	}
+	kv.replies = make(map[requestKey]ClientReply, len(snapshot.Replies))
+	for key, value := range snapshot.Replies {
+		kv.replies[key] = value
+	}
+	reply.Success = true
 	return nil
 }
 
@@ -371,7 +484,6 @@ func (kv *KVServer) heartbeatLoop(peer int) {
 	}
 }
 
-// The heartbeat loop owns this connection and uses it for one RPC at a time.
 type appendTransport struct {
 	conn net.Conn
 	client *rpc.Client
@@ -384,7 +496,7 @@ func (transport *appendTransport) close() {
 	}
 }
 
-func (transport *appendTransport) call(addr string, args AppendEntriesArgs, reply *AppendEntriesReply) error {
+func (transport *appendTransport) call(addr, method string, args, reply interface{}) error {
 	if transport.client == nil {
 		conn, err := net.DialTimeout("tcp", addr, appendRPCTimeout)
 		if err != nil {
@@ -395,7 +507,7 @@ func (transport *appendTransport) call(addr string, args AppendEntriesArgs, repl
 	}
 	err := transport.conn.SetDeadline(time.Now().Add(appendRPCTimeout))
 	if err == nil {
-		err = transport.client.Call("KVServer.AppendEntries", args, reply)
+		err = transport.client.Call(method, args, reply)
 	}
 	if err != nil {
 		transport.close()
@@ -411,46 +523,77 @@ func (kv *KVServer) replicateToPeer(peer int, transport *appendTransport) {
 		return
 	}
 	next := kv.nextIndex[peer]
+	if next <= kv.snapshot.LastIncludedIndex {
+		args := InstallSnapshotArgs{Term: kv.currentTerm, Snapshot: kv.snapshot}
+		kv.mu.Unlock()
+
+		var reply InstallSnapshotReply
+		if err := transport.call(kv.peers[peer], "KVServer.InstallSnapshot", args, &reply); err != nil {
+			return
+		}
+		kv.mu.Lock()
+		defer kv.mu.Unlock()
+		if kv.replicationReplyCurrent(args.Term, reply.Term) && reply.Success {
+			kv.recordReplication(peer, args.Snapshot.LastIncludedIndex)
+		}
+		return
+	}
+	prevTerm, found := kv.logTerm(next - 1)
+	if !found {
+		kv.mu.Unlock()
+		return
+	}
+	nextOffset := next - kv.snapshot.LastIncludedIndex
 	args := AppendEntriesArgs{
 		Term:         kv.currentTerm,
 		PrevLogIndex: next - 1,
-		PrevLogTerm:  kv.log[next-1].Term,
-		Entries:      append([]logEntry(nil), kv.log[next:]...),
+		PrevLogTerm:  prevTerm,
+		Entries:      append([]logEntry(nil), kv.log[nextOffset:]...),
 		LeaderCommit: kv.commitIndex,
 	}
 	kv.mu.Unlock()
 
 	var reply AppendEntriesReply
-	if err := transport.call(kv.peers[peer], args, &reply); err != nil {
+	if err := transport.call(kv.peers[peer], "KVServer.AppendEntries", args, &reply); err != nil {
 		return
 	}
 
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
-	if kv.isDead() {
+	if !kv.replicationReplyCurrent(args.Term, reply.Term) {
 		return
 	}
-	if reply.Term > kv.currentTerm {
-		kv.currentTerm = reply.Term
+	if reply.Success {
+		kv.recordReplication(peer, args.PrevLogIndex + len(args.Entries))
+	} else if reply.CompactedThrough >= next && reply.CompactedThrough <= kv.lastLogIndex() {
+		kv.nextIndex[peer] = reply.CompactedThrough + 1
+	} else {
+		kv.nextIndex[peer] = max(1, next-1)
+	}
+}
+
+func (kv *KVServer) replicationReplyCurrent(sentTerm, replyTerm int) bool {
+	if kv.isDead() {
+		return false
+	}
+	if replyTerm > kv.currentTerm {
+		kv.currentTerm = replyTerm
 		kv.votedFor = -1
 		kv.role = Follower
-		kv.notifyRequestsLocked()
+		kv.notifyRequest()
 		kv.resetDeadline()
 		if err := kv.saveStateToDisk(); err != nil {
 			kv.Kill()
 		}
-		return
+		return false
 	}
-	if kv.role != Leader || args.Term != kv.currentTerm {
-		return
-	}
-	if reply.Success {
-		kv.matchIndex[peer] = args.PrevLogIndex + len(args.Entries)
-		kv.nextIndex[peer] = kv.matchIndex[peer] + 1
-		kv.advanceLeaderCommitLocked()
-	} else {
-		kv.nextIndex[peer] = max(1, next-1)
-	}
+	return kv.role == Leader && sentTerm == kv.currentTerm
+}
+
+func (kv *KVServer) recordReplication(peer, index int) {
+	kv.matchIndex[peer] = max(kv.matchIndex[peer], index)
+	kv.nextIndex[peer] = kv.matchIndex[peer] + 1
+	kv.advanceLeaderCommit()
 }
 
 
@@ -459,21 +602,22 @@ func (kv *KVServer) becomeLeader() {
 	kv.nextIndex = make([]int, len(kv.peers))
 	kv.matchIndex = make([]int, len(kv.peers))
 
+
 	for peer := range kv.peers {
-		kv.nextIndex[peer] = len(kv.log)
+		kv.nextIndex[peer] = kv.lastLogIndex() + 1
 	}
-	// A current-term commit also commits the preceding log prefix on restart.
-	kv.appendLeaderEntryLocked(ClientArgs{Op: raftNoop})
+
+	kv.appendLeaderEntry(ClientArgs{Op: raftNoop})
 }
 
-func (kv *KVServer) appendLeaderEntryLocked(args ClientArgs) bool {
+func (kv *KVServer) appendLeaderEntry(args ClientArgs) bool {
 	kv.log = append(kv.log, logEntry{Term: kv.currentTerm, Command: args})
 	if err := kv.saveStateToDisk(); err != nil {
 		kv.Kill()
 		return false
 	}
-	kv.matchIndex[kv.me] = len(kv.log) - 1
-	kv.advanceLeaderCommitLocked()
+	kv.matchIndex[kv.me] = kv.lastLogIndex()
+	kv.advanceLeaderCommit()
 	for _, wake := range kv.replicateWake {
 		if wake != nil {
 			select {
@@ -485,10 +629,11 @@ func (kv *KVServer) appendLeaderEntryLocked(args ClientArgs) bool {
 	return true
 }
 
-func (kv *KVServer) advanceLeaderCommitLocked() {
+func (kv *KVServer) advanceLeaderCommit() {
 	majority := len(kv.peers)/2 + 1
-	for index := len(kv.log) - 1; index > kv.commitIndex; index-- {
-		if kv.log[index].Term != kv.currentTerm {
+	for index := kv.lastLogIndex(); index > kv.commitIndex; index-- {
+		term, found := kv.logTerm(index)
+		if !found || term != kv.currentTerm {
 			break
 		}
 		replicas := 0
@@ -498,18 +643,72 @@ func (kv *KVServer) advanceLeaderCommitLocked() {
 			}
 		}
 		if replicas >= majority {
-			kv.commitThroughLocked(index)
+			kv.commitThrough(index)
 			return
 		}
 	}
 }
 
-func (kv *KVServer) commitThroughLocked(index int) {
+func (kv *KVServer) commitThrough(index int) {
 	if index > kv.commitIndex {
 		kv.commitIndex = index
 		kv.applyCommitted()
-		kv.notifyRequestsLocked()
+		if kv.lastApplied-kv.snapshot.LastIncludedIndex >= snapshotInterval {
+			if err := kv.compact(); err != nil {
+				kv.Kill()
+				return
+			}
+		}
+		kv.notifyRequest()
 	}
+}
+
+func (kv *KVServer) compact() error {
+	index := kv.lastApplied
+	if index <= kv.snapshot.LastIncludedIndex {
+		return nil
+	}
+
+	term, found := kv.logTerm(index)
+	if !found {
+		return fmt.Errorf("snapshot index %d is outside the retained log", index)
+	}
+
+	values := make(map[string]string, len(kv.mp))
+	for key, value := range kv.mp {
+		values[key] = value
+	}
+
+	replies := make(map[requestKey]ClientReply, len(kv.replies))
+	for id, reply := range kv.replies {
+		replies[id] = reply
+	}
+
+	snapshot := snapshotState{
+		LastIncludedIndex: index,
+		LastIncludedTerm:  term,
+		Values:            values,
+		Replies:           replies,
+	}
+
+	offset := index - kv.snapshot.LastIncludedIndex
+	suffix := []logEntry{{Term: term}}
+	suffix = append(suffix, kv.log[offset+1:]...)
+
+	state := saveState{
+
+		CurrentTerm: kv.currentTerm,
+		VotedFor:    kv.votedFor,
+		Log:         suffix,
+		Snapshot:    snapshot,
+	}
+	if err := kv.writeStateToDisk(state); err != nil {
+		return err
+	}
+
+	kv.snapshot = snapshot
+	kv.log = suffix
+	return nil
 }
 
 func (kv *KVServer) getVotes(args RequestVoteArgs) {
@@ -549,7 +748,7 @@ func (kv *KVServer) getVotes(args RequestVoteArgs) {
 				kv.currentTerm = reply.Term
 				kv.votedFor = -1
 				kv.role = Follower
-				kv.notifyRequestsLocked()
+				kv.notifyRequest()
 
 				if err := kv.saveStateToDisk(); err != nil {
 					kv.Kill()
@@ -621,7 +820,7 @@ func (kv *KVServer) electionLoop() {
 			kv.mu.Unlock()
 			continue
 		}
-		args, err := kv.beginElectionLocked()
+		args, err := kv.beginElection()
 		kv.mu.Unlock()
 		if err != nil {
 			return
@@ -640,7 +839,8 @@ reply as the first time.
 func (kv *KVServer) applyCommitted() {
 	for kv.lastApplied < kv.commitIndex {
 		index := kv.lastApplied + 1
-		args := kv.log[index].Command
+		offset := index - kv.snapshot.LastIncludedIndex
+		args := kv.log[offset].Command
 		if args.Op != raftNoop {
 			kv.applyCommand(args)
 		}
@@ -668,8 +868,6 @@ func (kv *KVServer) applyCommand(args ClientArgs) ClientReply {
 		prior := kv.mp[args.Key]
 		kv.mp[args.Key] = prior + args.Value
 		result.Value = prior
-	default:
-		panic("unexpected operation in committed log: " + args.Op)
 	}
 
 	kv.replies[id] = result
@@ -706,7 +904,7 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 	}
 
 	term := kv.currentTerm
-	if !kv.appendLeaderEntryLocked(args) {
+	if !kv.appendLeaderEntry(args) {
 		kv.mu.Unlock()
 		*reply = ClientReply{Err: ErrShutdown}
 		return nil
@@ -962,6 +1160,7 @@ func main() {
 	me := flag.Int("me", -1, "kvserver: this server's index into -peers")
 	peersCSV := flag.String("peers", "", "kvserver / clerk: comma-separated full peer list")
 	dataDir := flag.String("data", "", "kvserver: directory for persistent state (created if missing)")
+
 	op := flag.String("op", "", "clerk: get | put | append")
 	key := flag.String("key", "", "clerk: key")
 	val := flag.String("val", "", "clerk: value for put/append")
