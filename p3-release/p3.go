@@ -14,19 +14,22 @@ is your design.
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/gob"
 	"flag"
 	"fmt"
-	"net/rpc"
+	"hash/crc32"
+	"io"
 	"net"
+	"net/rpc"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"encoding/gob"
-	"path/filepath"
-	"strings"
 )
 
 type requestKey struct {
@@ -35,6 +38,7 @@ type requestKey struct {
 }
 
 type Role int
+
 const (
 	Follower Role = 0
 	Candidate Role = 1
@@ -56,7 +60,16 @@ type logEntry struct {
 	Command ClientArgs
 }
 
+type walRecord struct {
+	Generation  uint64
+	CurrentTerm int
+	VotedFor    int
+	Offset      int
+	Entries     []logEntry
+}
+
 type saveState struct {
+	Generation uint64
 
 	CurrentTerm int
 	VotedFor int
@@ -92,7 +105,6 @@ type AppendEntriesArgs struct {
 }
 
 type AppendEntriesReply struct {
-
 	Term    int
 	Success bool
 	CompactedThrough int
@@ -104,7 +116,6 @@ type InstallSnapshotArgs struct {
 }
 
 type InstallSnapshotReply struct {
-
 	Term int
 	Success bool
 }
@@ -121,8 +132,6 @@ constructing a new one with the same dataDir and the same peers
 list.
 */
 type KVServer struct {
-
-
 	mu      sync.Mutex
 	peers   []string
 	me      int
@@ -139,6 +148,7 @@ type KVServer struct {
 	votedFor int
 	log []logEntry
 	snapshot snapshotState
+	walGeneration uint64
 
 	role Role
 	commitIndex int
@@ -150,7 +160,6 @@ type KVServer struct {
 	replicateWake []chan struct{}
 	requestChanged chan struct{}
 }
-
 
 func (kv *KVServer) notifyRequest() {
 	if kv.requestChanged != nil {
@@ -194,6 +203,10 @@ func (kv *KVServer) writeStateToDisk(state saveState) error {
 		return err
 	}
 
+	return kv.syncDataDir()
+}
+
+func (kv *KVServer) syncDataDir() error {
 	dir, err := os.Open(kv.dataDir)
 	if err != nil {
 		return err
@@ -202,14 +215,69 @@ func (kv *KVServer) writeStateToDisk(state saveState) error {
 	return dir.Sync()
 }
 
-func (kv *KVServer) saveStateToDisk() error {
-	state := saveState{CurrentTerm: kv.currentTerm, VotedFor: kv.votedFor, Log: kv.log, Snapshot: kv.snapshot}
-	return kv.writeStateToDisk(state)
+func (kv *KVServer) checkpoint(state saveState) error {
+	state.Generation = kv.walGeneration + 1
+	if err := kv.writeStateToDisk(state); err != nil {
+		return err
+	}
+	kv.walGeneration = state.Generation
+
+	file, err := os.OpenFile(filepath.Join(kv.dataDir, "raft.wal"), os.O_WRONLY, 0600)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if err := file.Truncate(0); err != nil {
+		return err
+	}
+	return file.Sync()
 }
 
-func (kv *KVServer) restoreState() (bool, error) {
-	path := filepath.Join(kv.dataDir, "state.gob")
-	file, err := os.Open(path)
+func (kv *KVServer) appendWAL(offset int, entries []logEntry) error {
+	record := walRecord{
+		Generation: kv.walGeneration, CurrentTerm: kv.currentTerm, VotedFor: kv.votedFor,
+		Offset: offset, Entries: entries,
+	}
+	var frame bytes.Buffer
+	frame.Write(make([]byte, 12))
+	if err := gob.NewEncoder(&frame).Encode(record); err != nil {
+		return err
+	}
+	raw := frame.Bytes()
+	binary.BigEndian.PutUint64(raw[:8], uint64(len(raw)-12))
+	binary.BigEndian.PutUint32(raw[8:12], crc32.ChecksumIEEE(raw[12:]))
+
+	path := filepath.Join(kv.dataDir, "raft.wal")
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	created := os.IsNotExist(err)
+	if created {
+		file, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|os.O_EXCL, 0600)
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, err := file.Write(raw); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if created {
+		return kv.syncDataDir()
+	}
+	return nil
+}
+
+func (kv *KVServer) saveStateToDisk() error {
+	return kv.appendWAL(0, nil)
+}
+
+func (kv *KVServer) replayWAL(state *saveState) (bool, error) {
+	file, err := os.OpenFile(filepath.Join(kv.dataDir, "raft.wal"), os.O_RDWR, 0600)
 	if os.IsNotExist(err) {
 		return false, nil
 	}
@@ -217,20 +285,89 @@ func (kv *KVServer) restoreState() (bool, error) {
 		return false, err
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
 
-	var state saveState
+	var header [12]byte
+	var offset int64
+	replayed := false
+	for info.Size()-offset >= int64(len(header)) {
+		if _, err := io.ReadFull(file, header[:]); err != nil {
+			return false, err
+		}
+		size := binary.BigEndian.Uint64(header[:8])
+		if size > uint64(info.Size()-offset-int64(len(header))) {
+			break
+		}
+		payload := make([]byte, size)
+		if _, err := io.ReadFull(file, payload); err != nil {
+			return false, err
+		}
+		if crc32.ChecksumIEEE(payload) != binary.BigEndian.Uint32(header[8:]) {
+			return false, fmt.Errorf("WAL checksum mismatch at byte %d", offset)
+		}
+		var record walRecord
+		if err := gob.NewDecoder(bytes.NewReader(payload)).Decode(&record); err != nil {
+			return false, err
+		}
+		offset += int64(len(header)) + int64(size)
+		if record.Generation < state.Generation {
+			continue
+		}
+		if record.Generation != state.Generation {
+			return false, fmt.Errorf("WAL generation %d has no matching checkpoint", record.Generation)
+		}
+		if len(record.Entries) != 0 {
+			if record.Offset < 1 || record.Offset > len(state.Log) {
+				return false, fmt.Errorf("invalid WAL log offset %d", record.Offset)
+			}
+			state.Log = append(state.Log[:record.Offset], record.Entries...)
+		}
+		state.CurrentTerm = record.CurrentTerm
+		state.VotedFor = record.VotedFor
+		replayed = true
+	}
+
+	if offset != info.Size() {
+		if err := file.Truncate(offset); err != nil {
+			return false, err
+		}
+	}
+	return replayed, file.Sync()
+}
+
+func (kv *KVServer) restoreState() (bool, error) {
+	path := filepath.Join(kv.dataDir, "state.gob")
+	file, err := os.Open(path)
+	found := err == nil
+	state := saveState{VotedFor: -1, Log: []logEntry{{Term: 0}}}
+	if found {
+		defer file.Close()
+		state = saveState{}
 	if err := gob.NewDecoder(file).Decode(&state); err != nil {
 		return false, err
 	}
 	if len(state.Log) == 0 {
 		return false, fmt.Errorf("saved log is missing its initial entry")
 	}
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	replayed, err := kv.replayWAL(&state)
+	if err != nil {
+		return false, err
+	}
+	if err := kv.syncDataDir(); err != nil {
+		return false, err
+	}
 
 	kv.currentTerm = state.CurrentTerm
-
 	kv.votedFor = state.VotedFor
 	kv.log = state.Log
 	kv.snapshot = state.Snapshot
+	kv.walGeneration = state.Generation
 	kv.commitIndex = kv.snapshot.LastIncludedIndex
 	kv.lastApplied = kv.snapshot.LastIncludedIndex
 	for key, value := range kv.snapshot.Values {
@@ -239,7 +376,7 @@ func (kv *KVServer) restoreState() (bool, error) {
 	for id, reply := range kv.snapshot.Replies {
 		kv.replies[id] = reply
 	}
-	return true, nil
+	return found || replayed, nil
 }
 
 func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) error {
@@ -271,7 +408,6 @@ func (kv *KVServer) RequestVote(args RequestVoteArgs, reply *RequestVoteReply) e
 	reply.Term = kv.currentTerm
 	lastIndex := kv.lastLogIndex()
 	lastTerm := kv.log[len(kv.log)-1].Term
-
 
 	logUpToDate := args.LastLogTerm > lastTerm || (args.LastLogTerm == lastTerm && args.LastLogIndex >= lastIndex)
 
@@ -376,7 +512,8 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 	prevTerm, found := kv.logTerm(args.PrevLogIndex)
 	matches := found && prevTerm == args.PrevLogTerm
 
-	logChanged := false
+	var replacement []logEntry
+	var replaceOffset int
 	if matches {
 		for offset, entry := range args.Entries {
 			index := args.PrevLogIndex + 1 + offset
@@ -384,13 +521,14 @@ func (kv *KVServer) AppendEntries(args AppendEntriesArgs, reply *AppendEntriesRe
 			if localOffset < len(kv.log) && kv.log[localOffset].Term == entry.Term {
 				continue
 			}
-			kv.log = append(kv.log[:localOffset], args.Entries[offset:]...)
-			logChanged = true
+			replaceOffset = localOffset
+			replacement = args.Entries[offset:]
+			kv.log = append(kv.log[:localOffset], replacement...)
 			break
 		}
 	}
-	if termChanged || logChanged {
-		if err := kv.saveStateToDisk(); err != nil {
+	if termChanged || len(replacement) != 0 {
+		if err := kv.appendWAL(replaceOffset, replacement); err != nil {
 			kv.Kill()
 			return err
 		}
@@ -445,7 +583,7 @@ func (kv *KVServer) InstallSnapshot(args InstallSnapshotArgs, reply *InstallSnap
 		suffix = append(suffix, kv.log[offset+1:]...)
 	}
 	state := saveState{CurrentTerm: kv.currentTerm, VotedFor: kv.votedFor, Log: suffix, Snapshot: snapshot}
-	if err := kv.writeStateToDisk(state); err != nil {
+	if err := kv.checkpoint(state); err != nil {
 		kv.Kill()
 		return err
 	}
@@ -596,12 +734,10 @@ func (kv *KVServer) recordReplication(peer, index int) {
 	kv.advanceLeaderCommit()
 }
 
-
 func (kv *KVServer) becomeLeader() {
 	kv.role = Leader
 	kv.nextIndex = make([]int, len(kv.peers))
 	kv.matchIndex = make([]int, len(kv.peers))
-
 
 	for peer := range kv.peers {
 		kv.nextIndex[peer] = kv.lastLogIndex() + 1
@@ -611,8 +747,9 @@ func (kv *KVServer) becomeLeader() {
 }
 
 func (kv *KVServer) appendLeaderEntry(args ClientArgs) bool {
+	offset := len(kv.log)
 	kv.log = append(kv.log, logEntry{Term: kv.currentTerm, Command: args})
-	if err := kv.saveStateToDisk(); err != nil {
+	if err := kv.appendWAL(offset, kv.log[offset:]); err != nil {
 		kv.Kill()
 		return false
 	}
@@ -702,7 +839,7 @@ func (kv *KVServer) compact() error {
 		Log:         suffix,
 		Snapshot:    snapshot,
 	}
-	if err := kv.writeStateToDisk(state); err != nil {
+	if err := kv.checkpoint(state); err != nil {
 		return err
 	}
 
@@ -874,7 +1011,6 @@ func (kv *KVServer) applyCommand(args ClientArgs) ClientReply {
 	return result
 }
 
-
 func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 	id := requestKey{ClerkId: args.ClerkId, Seq: args.Seq}
 
@@ -984,7 +1120,6 @@ type Clerk struct {
 
 	/* Add your state here. */
 }
-
 
 func generateClerkId() ClerkId {
 	var buf [8]byte

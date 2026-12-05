@@ -347,12 +347,20 @@ func TestClusterCompactionStorage(t *testing.T) {
 			t.Fatalf("operation %d: retained log length=%d", i, suffix)
 		}
 		info, err := os.Stat(filepath.Join(c.dirs[leader], "state.gob"))
+		var checkpointBytes int64
+		if err == nil {
+			checkpointBytes = info.Size()
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		walInfo, err := os.Stat(filepath.Join(c.dirs[leader], "raft.wal"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		peak = max(peak, info.Size())
+		persisted := checkpointBytes + walInfo.Size()
+		peak = max(peak, persisted)
 		if i%2500 == 0 {
-			t.Logf("operations=%d persisted_bytes=%d peak_sampled_bytes=%d retained_entries=%d applied=%d cached_replies=%d", i, info.Size(), peak, suffix, applied, replies)
+			t.Logf("operations=%d persisted_bytes=%d peak_sampled_bytes=%d retained_entries=%d applied=%d cached_replies=%d", i, persisted, peak, suffix, applied, replies)
 		}
 	}
 }
@@ -391,7 +399,7 @@ func TestSnapshotTransferAndSuffix(t *testing.T) {
 		logEntry{Term: 2, Command: ClientArgs{Op: OpAppend, Key: "x", Value: "C", ClerkId: 1, Seq: 2}},
 	)
 	leader.mu.Lock()
-	leader.commitThroughLocked(snapshotInterval)
+	leader.commitThrough(snapshotInterval)
 	leader.mu.Unlock()
 	if leader.snapshot.LastIncludedIndex != snapshotInterval || len(leader.log) != 2 {
 		t.Fatal("automatic compaction did not retain exactly the boundary and uncommitted suffix")
@@ -430,12 +438,12 @@ func TestLeaderCommitsOnlyWithCurrentTermMajority(t *testing.T) {
 		mp:          make(map[string]string),
 		replies:     make(map[requestKey]ClientReply),
 	}
-	kv.advanceLeaderCommitLocked()
+	kv.advanceLeaderCommit()
 	if kv.commitIndex != 0 {
 		t.Fatalf("committed without a majority in the current term: %d", kv.commitIndex)
 	}
 	kv.matchIndex[1] = 2
-	kv.advanceLeaderCommitLocked()
+	kv.advanceLeaderCommit()
 	if kv.commitIndex != 2 || kv.lastApplied != 2 || kv.mp["x"] != "7" {
 		t.Fatalf("did not commit and apply through index 2: commit=%d applied=%d map=%v",
 			kv.commitIndex, kv.lastApplied, kv.mp)
@@ -559,4 +567,64 @@ func TestClientRequestDuplicateAppend(t *testing.T) {
 	request(appendB, "A")
 	request(appendB, "A")
 	request(ClientArgs{Op: OpGet, Key: "x", ClerkId: 1, Seq: 3}, "AB")
+}
+
+func TestWALRecovery(t *testing.T) {
+	dir := t.TempDir()
+	newReplica := func() *KVServer {
+		return &KVServer{dataDir: dir, mp: make(map[string]string), replies: make(map[requestKey]ClientReply)}
+	}
+	replica := newReplica()
+	replica.currentTerm = 2
+	replica.votedFor = 1
+	old := logEntry{Term: 1, Command: ClientArgs{Op: OpPut, Key: "x", Value: "old"}}
+	replacement := logEntry{Term: 2, Command: ClientArgs{Op: OpPut, Key: "x", Value: "new"}}
+	for _, entry := range []logEntry{old, replacement} {
+		if err := replica.appendWAL(1, []logEntry{entry}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Leave part of a frame header behind, then recover and resume writing.
+	path := filepath.Join(dir, "raft.wal")
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := file.Write([]byte{0, 0, 0})
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatalf("write torn frame: write=%v close=%v", writeErr, closeErr)
+	}
+	restored := newReplica()
+	if found, err := restored.restoreState(); err != nil || !found {
+		t.Fatalf("restore found=%v err=%v", found, err)
+	}
+	if restored.currentTerm != 2 || restored.votedFor != 1 || len(restored.log) != 2 || restored.log[1] != replacement {
+		t.Fatalf("incorrect WAL recovery: term=%d vote=%d log=%+v", restored.currentTerm, restored.votedFor, restored.log)
+	}
+	restored.votedFor = 0
+	if err := restored.saveStateToDisk(); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := replica.restoreState(); err != nil || !found || replica.votedFor != 0 {
+		t.Fatalf("restore after appending to repaired WAL: found=%v vote=%d err=%v", found, replica.votedFor, err)
+	}
+
+	// Simulate a crash after publishing a checkpoint but before truncating the WAL.
+	state := saveState{
+		Generation: 1, CurrentTerm: 3, VotedFor: -1,
+		Log:      []logEntry{{Term: 2}},
+		Snapshot: snapshotState{LastIncludedIndex: 1, LastIncludedTerm: 2, Values: map[string]string{"x": "new"}},
+	}
+	if err := replica.writeStateToDisk(state); err != nil {
+		t.Fatal(err)
+	}
+	restored = newReplica()
+	if found, err := restored.restoreState(); err != nil || !found {
+		t.Fatalf("checkpoint restore found=%v err=%v", found, err)
+	}
+	if restored.currentTerm != 3 || restored.votedFor != -1 || len(restored.log) != 1 || restored.mp["x"] != "new" {
+		t.Fatalf("stale WAL overrode checkpoint: term=%d vote=%d log=%+v map=%+v", restored.currentTerm, restored.votedFor, restored.log, restored.mp)
+	}
 }

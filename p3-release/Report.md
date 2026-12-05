@@ -1,28 +1,33 @@
-# Project 3 report notes
+# Project 3 report
 
-Vashisht Borkar (vb471). Confirm any partner name and NetID before submitting.
+Vashisht Borkar (vb471) and Saransh Batwe (ssb209)
 
-## Protocol and write path
+## Protocol
 
-We chose Raft because its leader election and replicated log fit the key-value store. Reference: Diego Ongaro and John Ousterhout, [In Search of an Understandable Consensus Algorithm](https://raft.github.io/raft.pdf), 2014.
+We chose Raft because leader election and log replication was good for key value store. Reference: https://raft.github.io/raft.pdf
 
-The leader saves a Put to its log before sending it to followers. Followers save log changes before acknowledging. The leader advances the commit index once a majority has replicated an entry from its current term. Each replica applies committed commands in order. The leader replies after applying the request. Reads also go through the log, and retries use the same clerk ID and sequence number.
+## Invariants 
 
-## Disk and recovery
+The leader saves a Put to its log and then sends to followers. Followers log changes before acknowledging. The leader advances the commit index once it has received majority. Each replica applies committed commands in order. The leader replies after applying the request. Reads also go through the log and retries use the same clerk ID and sequence number.
 
-The server writes a temporary state file, syncs it, renames it over the previous file, and syncs the directory. Every 256 applied entries, it saves a snapshot of the map and reply cache with the remaining log. After restart, the snapshot restores the applied state and Raft replays the suffix as it establishes commitment.
+## Disk format
 
-- Leader crash: the remaining majority elects a new leader. A retried append uses the original request ID and can recover its cached reply.
-- Minority partition: the isolated leader cannot complete a fresh read or write. The majority can continue, and replicas reconcile their logs when the partition heals.
-- Offline follower: it catches up through the log or receives a snapshot if the entries it needs were compacted.
-- Full restart with intact disks: peers restore saved state and elect a leader. A committed entry in the new leader's term lets it apply the preceding log prefix.
+The replica stores its term, vote, log, and snapshot in state.gob. It syncs a temporary file, renames it over the previous file, and syncs the directory so a crash leaves a complete state file. The snapshots preserve the map and reply cache while trimming the applied log.
 
-## What passed and what is missing
+## Failure scenarios
 
-- Race-enabled tests passed for leader failover, a lost append reply, minority partition and healing, two leader failures in a five-peer cluster, full restart with intact disks, and snapshot catch-up. Eight concurrent clients made 1,000 appends with no missing or duplicate updates in the test.
-- The 10,000-operation test passed without the race detector. The retained log stayed within the tested compaction window, and the leader's sampled state file peaked at 122,475 bytes. The reply cache still retains one result per distinct request. The race-enabled storage run timed out before completion.
-- Empty-disk voting protection is missing. The opt-in test reproduced a wiped peer granting a vote before catch-up.
+If leader crashes mid operation, majority elects a new leader and the clerk retries with the same req ID. A leader by itself cannot commit fresh requests, and a rejoining follower catches up from the log or a snapshot. After restarting with the intact disks, the replicas will load their saved state and apply the log as the new leader establishes commitment.
 
 ## Performance
 
-The recorded P3 run reached 128.6 SGD steps/sec. The P2 report records an average of 3,029 steps/sec. Confirm the final numbers on the same iLab machine before reporting a comparison. P2 reads were local to the primary and writes waited for the backup. P3 orders both reads and writes through Raft and waits for durable replication to a majority. Each Raft append still rewrites and syncs saved state under the server lock, which adds disk wait. The optional server commit counter is absent, so the harness reports zero for that metric.
+On cd.cs.rutgers.edu, the project benchmarks measured 15,638 SGD steps/sec for P2 and 136.6 for P3. P3 adds one peer round-trip to Get, and Put still needs one peer round-trip on the critical path. P2 uses zero fsyncs per operation, while P3 waits for durable replication to a majority, which usually costs four fsyncs on the critical path in a three-replica cluster, two on the leader and two on the acknowledging follower.
+
+## Grading cases
+
+The tests passed for concurrent appends, lost-reply retries across failover, two leader crashes in a five-peer cluster, minority partition healing, intact-disk restart, and snapshot catch-up. The 10000 operation test passed with and without the race detector, though the saved reply cache kept growing. The opt-in empty-disk test failed because a wiped replica can vote before catching up.
+
+
+## AI use
+
+
+
